@@ -1,4 +1,7 @@
-//! `rustdesk-term <id> [--password <pw>] [--timeout <secs>] [--] [command...]`
+//! `rustdesk-term <id> [--password <pw>] [--admin-user <user> [--admin-password <pw>]] [--timeout <secs>] [--] [command...]`
+//!
+//! With `--admin-user`, a Windows peer checks that the account is an administrator and runs the
+//! shell as SYSTEM, the same login the terminal window's "Run as administrator" uses.
 //!
 //! Runs one command in a fresh remote RustDesk terminal and exits with its exit code, so
 //! scripts and AI agents can use the remote terminal without the UI. The command's output goes
@@ -43,13 +46,20 @@ const LOGIN_MSG_PASSWORD_WRONG: &str = "Wrong Password";
 const LOGIN_MSG_2FA_WRONG: &str = "Wrong 2FA Code";
 const REQUIRE_2FA: &str = "2FA Required";
 const LOGIN_MSG_NO_PASSWORD_ACCESS: &str = "No Password Access";
-const USAGE: &str = "Usage: rustdesk-term <id> [--password <password>] [--timeout <seconds>] [--] [command...]\n\
+// Sent by the controlled side when the admin logon fails or the account is not an administrator.
+const LOGIN_MSG_ADMIN_FAILED: &str = "Incorrect username or password.";
+const LOGIN_MSG_INSTALLED_ONLY: &str = "Supported only in the installed version.";
+const USAGE: &str = "Usage: rustdesk-term <id> [--password <password>] [--admin-user <user> [--admin-password <password>]] [--timeout <seconds>] [--] [command...]\n\
     The command is read from stdin when none is given. RUSTDESK_PASSWORD may be used instead of --password.\n\
+    --admin-user runs the shell as SYSTEM on a Windows peer, after it checks that the account is a local or\n\
+    domain administrator. RUSTDESK_ADMIN_PASSWORD may be used instead of --admin-password.\n\
     --timeout 0 waits forever (default 120). Exit code: the remote command's, 124 on timeout, 255 on failure, 2 on usage error.";
 
 struct Options {
     id: String,
     password: String,
+    admin_user: String,
+    admin_password: String,
     timeout: Option<Duration>,
     command: String,
 }
@@ -57,6 +67,8 @@ struct Options {
 fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut id = None;
     let mut password = std::env::var("RUSTDESK_PASSWORD").unwrap_or_default();
+    let mut admin_user = String::new();
+    let mut admin_password = std::env::var("RUSTDESK_ADMIN_PASSWORD").unwrap_or_default();
     let mut timeout = Some(Duration::from_secs(DEFAULT_TIMEOUT_SECS));
     let mut command = Vec::new();
     let mut it = args.iter();
@@ -67,6 +79,15 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             "--password" => {
                 password = it.next().ok_or("--password needs a value")?.clone();
+            }
+            "--admin-user" => {
+                admin_user = it.next().ok_or("--admin-user needs a value")?.trim().to_owned();
+                if admin_user.is_empty() {
+                    return Err("--admin-user needs a value".to_owned());
+                }
+            }
+            "--admin-password" => {
+                admin_password = it.next().ok_or("--admin-password needs a value")?.clone();
             }
             "--timeout" => {
                 let secs: u64 = it
@@ -88,9 +109,14 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         }
     }
     let id = id.ok_or("missing peer id")?;
+    if admin_user.is_empty() {
+        admin_password.clear();
+    }
     Ok(Options {
         id,
         password,
+        admin_user,
+        admin_password,
         timeout,
         command: command.join(" "),
     })
@@ -388,6 +414,9 @@ async fn drive(
             "Insecure connection: the remote side's key could not be verified, refusing to continue.",
         );
     }
+    if !peer.is_secured() && !opts.admin_user.is_empty() {
+        return fail("Refusing to send the administrator password over an unencrypted connection.");
+    }
     let mut password_source = PasswordSource::None;
     let mut windows_peer = false;
     loop {
@@ -420,7 +449,9 @@ async fn drive(
             }
             Some(message::Union::LoginResponse(lr)) => match lr.union {
                 Some(login_response::Union::Error(err)) => {
-                    if let Some(code) = handle_login_error(&err, password_source) {
+                    if let Some(code) =
+                        handle_login_error(&err, password_source, !opts.admin_user.is_empty())
+                    {
                         return code;
                     }
                 }
@@ -437,6 +468,13 @@ async fn drive(
                         );
                     }
                     windows_peer = pi.platform == PLATFORM_WINDOWS;
+                    // Other platforms ignore the admin login and would run an ordinary shell.
+                    if !opts.admin_user.is_empty() && !windows_peer {
+                        return fail(&format!(
+                            "--admin-user is only supported for Windows peers; this peer runs {}.",
+                            pi.platform
+                        ));
+                    }
                     let mut action = TerminalAction::new();
                     action.set_open(OpenTerminal {
                         terminal_id: TERMINAL_ID,
@@ -558,7 +596,12 @@ fn create_login_msg(opts: &Options, hash: &Hash) -> (Message, PasswordSource) {
         my_platform: whoami::platform().to_string(),
         session_id: rand::random(),
         version: connect::CLIENT_VERSION.to_owned(),
-        os_login: Some(OSLogin::default()).into(),
+        os_login: Some(OSLogin {
+            username: opts.admin_user.clone(),
+            password: opts.admin_password.clone(),
+            ..Default::default()
+        })
+        .into(),
         ..Default::default()
     };
     lr.set_terminal(Terminal::new());
@@ -568,8 +611,15 @@ fn create_login_msg(opts: &Options, hash: &Hash) -> (Message, PasswordSource) {
 }
 
 /// Returns the exit code when the error ends the run.
-fn handle_login_error(err: &str, source: PasswordSource) -> Option<i32> {
+fn handle_login_error(err: &str, source: PasswordSource, admin: bool) -> Option<i32> {
     match err {
+        LOGIN_MSG_ADMIN_FAILED if admin => Some(fail(
+            "Administrator login failed: wrong username or password, or the account is not an administrator. \
+             Use a local or domain account (not a Microsoft online account), e.g. .\\Administrator or DOMAIN\\user.",
+        )),
+        LOGIN_MSG_INSTALLED_ONLY if admin => Some(fail(
+            "--admin-user needs RustDesk to be installed on the remote side, not run as a portable app.",
+        )),
         LOGIN_MSG_PASSWORD_WRONG => Some(fail(match source {
             PasswordSource::Saved => {
                 "Wrong password: the password saved for this peer was not accepted. Pass --password or set RUSTDESK_PASSWORD."
@@ -632,5 +682,19 @@ mod tests {
         assert_eq!(opts.id, "123456789");
         assert_eq!(opts.timeout, Some(Duration::from_secs(5)));
         assert_eq!(opts.command, "echo a b");
+    }
+
+    #[test]
+    fn admin_credentials_go_into_the_os_login() {
+        let args: Vec<String> = ["123456789", "--admin-user", "DOMAIN\\ops", "--admin-password", "s3cret", "--", "whoami"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let opts = parse_args(&args).unwrap();
+        let (msg, _) = create_login_msg(&opts, &Hash::new());
+        let os_login = &msg.login_request().os_login;
+        assert_eq!(os_login.username, "DOMAIN\\ops");
+        assert_eq!(os_login.password, "s3cret");
+        assert_eq!(opts.command, "whoami");
     }
 }
