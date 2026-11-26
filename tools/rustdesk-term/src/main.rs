@@ -142,10 +142,15 @@ impl Markers {
         let b64 = STANDARD.encode(command.as_bytes());
         // The leading space keeps the line out of the shell history where supported.
         if windows_peer {
+            // Pipeline output is formatted lazily (tables wait ~300ms for column widths) and would
+            // land after the Write-Host end marker, so it is rendered with Out-String first.
+            // `$?` stays true after `&` when a cmdlet inside reports a non-terminating error, so
+            // failure is a native exit code, else any error added to `$Error`.
             format!(
-                " Write-Host ('__RD_B_'+'{nonce}__'); $global:LASTEXITCODE=0; \
-                try {{ & ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')))); \
-                $__rdc = if ($?) {{ [int]$global:LASTEXITCODE }} elseif ($global:LASTEXITCODE) {{ $global:LASTEXITCODE }} else {{ 1 }} }} \
+                " Write-Host ('__RD_B_'+'{nonce}__'); $global:LASTEXITCODE=0; $__rde=$global:Error.Count; \
+                try {{ $__rdo = & ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')))); \
+                $__rdc = if ($global:LASTEXITCODE) {{ $global:LASTEXITCODE }} elseif ($global:Error.Count -gt $__rde) {{ 1 }} else {{ 0 }}; \
+                if ($null -ne $__rdo) {{ $__rdo | Out-String -Stream | Write-Host }} }} \
                 catch {{ Write-Host ($_ | Out-String); $__rdc = 1 }}; \
                 Write-Host ('__RD_E_'+'{nonce}_'+$__rdc+'__'); exit\r"
             )
@@ -682,6 +687,24 @@ mod tests {
         assert_eq!(opts.id, "123456789");
         assert_eq!(opts.timeout, Some(Duration::from_secs(5)));
         assert_eq!(opts.command, "echo a b");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_wrapper_keeps_table_output_and_reports_cmdlet_failure() {
+        let markers = Markers::new("abc");
+        let line = markers.wrap(
+            "Get-Process -Id $PID | Select-Object Id, ProcessName; Get-Item C:\\rd-term-missing",
+            true,
+        );
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", line.trim()])
+            .output()
+            .unwrap();
+        let mut scanner = OutputScanner::new(markers);
+        let (output, code) = scanner.feed(&out.stdout).unwrap();
+        assert!(String::from_utf8_lossy(&output).contains("ProcessName"));
+        assert_eq!(code, 1);
     }
 
     #[test]
