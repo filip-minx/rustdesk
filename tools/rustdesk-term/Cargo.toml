@@ -1,0 +1,27 @@
+[package]
+name = "rustdesk-term"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Run one command in a remote RustDesk terminal and exit with its exit code"
+publish = false
+
+# Its own workspace, so it builds without the root crate and its media/UI dependencies.
+[workspace]
+
+[[bin]]
+name = "rustdesk-term"
+path = "src/main.rs"
+
+[dependencies]
+hbb_common = { path = "../../libs/hbb_common" }
+base = { path = "../../libs/base" }
+
+# Same pin as the root Cargo.toml, so hbb_common's tungstenite resolves to the same fork.
+[patch.crates-io]
+tungstenite = { git = "https://github.com/rustdesk-org/tungstenite-rs", rev = "efce47e5364f00a63302cf07ab1fb13ded478914" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
