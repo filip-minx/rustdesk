@@ -1,4 +1,8 @@
 //! `rustdesk-term <id> [--password <pw>] [--admin-user <user> [--admin-password <pw>]] [--timeout <secs>] [--] [command...]`
+//! `rustdesk-term <id> [--password <pw>] [--timeout <secs>] [--overwrite] (--upload <local> <remote> | --download <remote> <local>)`
+//!
+//! `--upload` and `--download` copy a file or directory over a file transfer connection
+//! instead; see `copy.rs`.
 //!
 //! With `--admin-user`, a Windows peer checks that the account is an administrator and runs the
 //! shell as SYSTEM, the same login the terminal window's "Run as administrator" uses.
@@ -12,6 +16,7 @@
 //! printed from pieces, so the shell's echo of the typed line never contains it.
 
 mod connect;
+mod copy;
 
 use std::{
     io::{Read, Write},
@@ -50,10 +55,15 @@ const LOGIN_MSG_NO_PASSWORD_ACCESS: &str = "No Password Access";
 const LOGIN_MSG_ADMIN_FAILED: &str = "Incorrect username or password.";
 const LOGIN_MSG_INSTALLED_ONLY: &str = "Supported only in the installed version.";
 const USAGE: &str = "Usage: rustdesk-term <id> [--password <password>] [--admin-user <user> [--admin-password <password>]] [--timeout <seconds>] [--] [command...]\n\
+    \x20      rustdesk-term <id> [--password <password>] [--timeout <seconds>] [--overwrite] (--upload <local> <remote> | --download <remote> <local>)\n\
     The command is read from stdin when none is given. RUSTDESK_PASSWORD may be used instead of --password.\n\
     --admin-user runs the shell as SYSTEM on a Windows peer, after it checks that the account is a local or\n\
     domain administrator. RUSTDESK_ADMIN_PASSWORD may be used instead of --admin-password.\n\
-    --timeout 0 waits forever (default 120). Exit code: the remote command's, 124 on timeout, 255 on failure, 2 on usage error.";
+    --upload / --download copy a file or directory. A destination that is an existing directory, or ends with a\n\
+    separator, receives the source inside it. Relative remote paths start at the remote home directory. An existing\n\
+    destination file that differs is an error unless --overwrite is given; identical files are skipped.\n\
+    --timeout 0 waits forever (default 120 for a command, none for a copy). Exit code: the remote command's\n\
+    (0 for a finished copy), 124 on timeout, 255 on failure, 2 on usage error.";
 
 struct Options {
     id: String,
@@ -62,6 +72,8 @@ struct Options {
     admin_password: String,
     timeout: Option<Duration>,
     command: String,
+    copy: Option<copy::Copy>,
+    overwrite: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -69,8 +81,10 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut password = std::env::var("RUSTDESK_PASSWORD").unwrap_or_default();
     let mut admin_user = String::new();
     let mut admin_password = std::env::var("RUSTDESK_ADMIN_PASSWORD").unwrap_or_default();
-    let mut timeout = Some(Duration::from_secs(DEFAULT_TIMEOUT_SECS));
+    let mut timeout = None;
     let mut command = Vec::new();
+    let mut copy = None;
+    let mut overwrite = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -94,8 +108,31 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     .next()
                     .and_then(|v| v.parse().ok())
                     .ok_or("--timeout needs a number of seconds")?;
-                timeout = (secs > 0).then(|| Duration::from_secs(secs));
+                timeout = Some((secs > 0).then(|| Duration::from_secs(secs)));
             }
+            "--upload" | "--download" => {
+                if copy.is_some() {
+                    return Err("give only one --upload or --download".to_owned());
+                }
+                let mut path = || {
+                    it.next()
+                        .filter(|p| !p.is_empty())
+                        .cloned()
+                        .ok_or(format!("{arg} needs a source and a destination path"))
+                };
+                let (from, to) = (path()?, path()?);
+                let direction = if arg == "--upload" {
+                    copy::Direction::Upload
+                } else {
+                    copy::Direction::Download
+                };
+                copy = Some(copy::Copy {
+                    direction,
+                    from,
+                    to,
+                });
+            }
+            "--overwrite" => overwrite = true,
             _ if id.is_none() => {
                 if arg.starts_with('-') {
                     return Err(format!("unknown option {arg}"));
@@ -109,9 +146,22 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         }
     }
     let id = id.ok_or("missing peer id")?;
+    if copy.is_some() {
+        if !command.is_empty() {
+            return Err("--upload and --download take no command".to_owned());
+        }
+        if !admin_user.is_empty() {
+            return Err("--admin-user only applies to running a command".to_owned());
+        }
+    }
     if admin_user.is_empty() {
         admin_password.clear();
     }
+    // A copy may legitimately run long; a stalled one still ends at the idle timeout.
+    let timeout = timeout.unwrap_or_else(|| {
+        copy.is_none()
+            .then(|| Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+    });
     Ok(Options {
         id,
         password,
@@ -119,6 +169,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         admin_password,
         timeout,
         command: command.join(" "),
+        copy,
+        overwrite,
     })
 }
 
@@ -329,13 +381,13 @@ fn run(args: &[String]) -> i32 {
             return EXIT_USAGE;
         }
     };
-    if opts.command.trim().is_empty() {
+    if opts.copy.is_none() && opts.command.trim().is_empty() {
         if let Err(e) = std::io::stdin().read_to_string(&mut opts.command) {
             eprintln!("Failed to read the command from stdin: {}", e);
             return EXIT_USAGE;
         }
     }
-    if opts.command.trim().is_empty() {
+    if opts.copy.is_none() && opts.command.trim().is_empty() {
         eprintln!("No command given.\n{}", USAGE);
         return EXIT_USAGE;
     }
@@ -353,6 +405,24 @@ fn run(args: &[String]) -> i32 {
 }
 
 async fn exec(opts: &Options) -> i32 {
+    if let Some(copy) = &opts.copy {
+        let mut peer = None;
+        let fut = copy::run(opts, copy, &mut peer);
+        let code = match opts.timeout {
+            Some(t) => match tokio::time::timeout(t, fut).await {
+                Ok(code) => code,
+                Err(_) => {
+                    eprintln!("Timed out.");
+                    EXIT_TIMEOUT
+                }
+            },
+            None => fut.await,
+        };
+        if let Some(peer) = peer.as_mut() {
+            close(peer, false).await;
+        }
+        return code;
+    }
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let mut scanner = OutputScanner::new(Markers::new(&nonce));
     let mut peer = None;
@@ -400,159 +470,220 @@ async fn send(peer: &mut Stream, set: impl FnOnce(&mut Message)) {
     }
 }
 
+/// Why reading the connection stopped.
+enum Ended {
+    Error(String),
+    /// The remote side sent a close reason, so there is no point sending it a close.
+    ClosedByPeer(String),
+}
+
+impl Ended {
+    fn fail(self, peer_slot: &mut Option<Stream>) -> i32 {
+        match self {
+            Ended::Error(e) => fail(&e),
+            Ended::ClosedByPeer(reason) => {
+                *peer_slot = None;
+                fail(&format!("Connection closed by the remote side: {}", reason))
+            }
+        }
+    }
+}
+
+/// The next message the caller has to handle. Answers the peer's delay probes itself.
+async fn next_message(peer: &mut Stream) -> Result<message::Union, Ended> {
+    loop {
+        match timeout(IDLE_TIMEOUT_MS, peer.next()).await {
+            Ok(res) => {
+                if let Some(union) = incoming(res, peer).await? {
+                    return Ok(union);
+                }
+            }
+            Err(_) => {
+                return Err(Ended::Error(
+                    "Connection timed out: nothing received from the remote side.".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+/// Handles what `peer.next()` returned; `None` when the message needs nothing more.
+async fn incoming(
+    res: Option<Result<hbb_common::bytes::BytesMut, std::io::Error>>,
+    peer: &mut Stream,
+) -> Result<Option<message::Union>, Ended> {
+    let bytes = match res {
+        Some(Ok(bytes)) => bytes,
+        Some(Err(e)) => return Err(Ended::Error(format!("Connection error: {}", e))),
+        None => return Err(Ended::Error("Connection closed.".to_owned())),
+    };
+    let Ok(msg) = Message::parse_from_bytes(&bytes) else {
+        log::debug!("ignored an unparsable message of {} bytes", bytes.len());
+        return Ok(None);
+    };
+    match msg.union {
+        Some(message::Union::TestDelay(t)) => {
+            if !t.from_client {
+                let mut msg_out = Message::new();
+                msg_out.set_test_delay(t);
+                if let Err(e) = peer.send(&msg_out).await {
+                    log::debug!("failed to echo test delay: {}", e);
+                }
+            }
+            Ok(None)
+        }
+        Some(message::Union::Misc(Misc {
+            union: Some(misc::Union::CloseReason(reason)),
+            ..
+        })) => Err(Ended::ClosedByPeer(reason)),
+        union => Ok(union),
+    }
+}
+
+/// Connects and logs in as `conn_type`; the peer's info, or the exit code when that fails.
+async fn connect_and_login(
+    opts: &Options,
+    conn_type: ConnType,
+    peer_slot: &mut Option<Stream>,
+) -> Result<PeerInfo, i32> {
+    let key = connect::get_key();
+    let token = LocalConfig::get_option("access_token");
+    let conn = match connect::connect(&opts.id, &key, &token, conn_type).await {
+        Ok(conn) => conn,
+        Err(e) => return Err(fail(&format!("Failed to connect to {}: {}", opts.id, e))),
+    };
+    log::info!("connected to {} via {}", opts.id, conn.typ);
+    let peer = peer_slot.insert(conn.stream);
+    if !peer.is_secured() && !connect::is_direct_ip_access(&opts.id) {
+        return Err(fail(
+            "Insecure connection: the remote side's key could not be verified, refusing to continue.",
+        ));
+    }
+    if !peer.is_secured() && !opts.admin_user.is_empty() {
+        return Err(fail(
+            "Refusing to send the administrator password over an unencrypted connection.",
+        ));
+    }
+    let mut password_source = PasswordSource::None;
+    loop {
+        match next_message(peer).await {
+            Err(e) => return Err(e.fail(peer_slot)),
+            Ok(message::Union::Hash(hash)) => {
+                let (login, source) = create_login_msg(opts, &hash);
+                password_source = source;
+                if let Err(e) = peer.send(&login).await {
+                    return Err(fail(&format!("Failed to send the login request: {}", e)));
+                }
+            }
+            Ok(message::Union::LoginResponse(lr)) => match lr.union {
+                Some(login_response::Union::Error(err)) => {
+                    if let Some(code) =
+                        handle_login_error(&err, password_source, !opts.admin_user.is_empty())
+                    {
+                        return Err(code);
+                    }
+                }
+                Some(login_response::Union::PeerInfo(pi)) => return Ok(pi),
+                _ => {}
+            },
+            Ok(_) => {}
+        }
+    }
+}
+
 async fn drive(
     opts: &Options,
     scanner: &mut OutputScanner,
     peer_slot: &mut Option<Stream>,
     opened: &mut bool,
 ) -> i32 {
-    let key = connect::get_key();
-    let token = LocalConfig::get_option("access_token");
-    let conn = match connect::connect(&opts.id, &key, &token, ConnType::TERMINAL).await {
-        Ok(conn) => conn,
-        Err(e) => return fail(&format!("Failed to connect to {}: {}", opts.id, e)),
+    let pi = match connect_and_login(opts, ConnType::TERMINAL, peer_slot).await {
+        Ok(pi) => pi,
+        Err(code) => return code,
     };
-    log::info!("connected to {} via {}", opts.id, conn.typ);
-    let peer = peer_slot.insert(conn.stream);
-    if !peer.is_secured() && !connect::is_direct_ip_access(&opts.id) {
+    let Some(peer) = peer_slot.as_mut() else {
+        return fail("Connection closed.");
+    };
+    if !pi.features.terminal {
         return fail(
-            "Insecure connection: the remote side's key could not be verified, refusing to continue.",
+            if hbb_common::get_version_number(&pi.version)
+                < hbb_common::get_version_number("1.4.1")
+            {
+                "Remote terminal is not supported by the remote side. Please upgrade to version 1.4.1 or higher."
+            } else {
+                "Remote terminal is not supported by the remote side."
+            },
         );
     }
-    if !peer.is_secured() && !opts.admin_user.is_empty() {
-        return fail("Refusing to send the administrator password over an unencrypted connection.");
+    let windows_peer = pi.platform == PLATFORM_WINDOWS;
+    // Other platforms ignore the admin login and would run an ordinary shell.
+    if !opts.admin_user.is_empty() && !windows_peer {
+        return fail(&format!(
+            "--admin-user is only supported for Windows peers; this peer runs {}.",
+            pi.platform
+        ));
     }
-    let mut password_source = PasswordSource::None;
-    let mut windows_peer = false;
+    let mut action = TerminalAction::new();
+    action.set_open(OpenTerminal {
+        terminal_id: TERMINAL_ID,
+        rows: ROWS,
+        cols: COLS,
+        ..Default::default()
+    });
+    let mut msg_out = Message::new();
+    msg_out.set_terminal_action(action);
+    if let Err(e) = peer.send(&msg_out).await {
+        return fail(&format!("Failed to open the terminal: {}", e));
+    }
     loop {
-        let bytes = match timeout(IDLE_TIMEOUT_MS, peer.next()).await {
-            Ok(Some(Ok(bytes))) => bytes,
-            Ok(Some(Err(e))) => {
+        let response = match next_message(peer).await {
+            Ok(message::Union::TerminalResponse(response)) => response,
+            Ok(_) => continue,
+            Err(e) => {
                 write_stdout(&scanner.partial());
-                return fail(&format!("Connection error: {}", e));
-            }
-            Ok(None) => {
-                write_stdout(&scanner.partial());
-                return fail("Connection closed.");
-            }
-            Err(_) => {
-                write_stdout(&scanner.partial());
-                return fail("Connection timed out: nothing received from the remote side.");
+                return e.fail(peer_slot);
             }
         };
-        let Ok(msg) = Message::parse_from_bytes(&bytes) else {
-            log::debug!("ignored an unparsable message of {} bytes", bytes.len());
-            continue;
-        };
-        match msg.union {
-            Some(message::Union::Hash(hash)) => {
-                let (login, source) = create_login_msg(opts, &hash);
-                password_source = source;
-                if let Err(e) = peer.send(&login).await {
-                    return fail(&format!("Failed to send the login request: {}", e));
+        match response.union {
+            Some(TerminalUnion::Opened(o)) => {
+                if !o.success {
+                    return fail(&format!("Failed to open terminal: {}", o.message));
+                }
+                *opened = true;
+                let mut action = TerminalAction::new();
+                action.set_data(TerminalData {
+                    terminal_id: TERMINAL_ID,
+                    data: scanner.markers.wrap(&opts.command, windows_peer).into_bytes().into(),
+                    ..Default::default()
+                });
+                let mut msg_out = Message::new();
+                msg_out.set_terminal_action(action);
+                if let Err(e) = peer.send(&msg_out).await {
+                    return fail(&format!("Failed to send the command: {}", e));
                 }
             }
-            Some(message::Union::LoginResponse(lr)) => match lr.union {
-                Some(login_response::Union::Error(err)) => {
-                    if let Some(code) =
-                        handle_login_error(&err, password_source, !opts.admin_user.is_empty())
-                    {
-                        return code;
-                    }
-                }
-                Some(login_response::Union::PeerInfo(pi)) => {
-                    if !pi.features.terminal {
-                        return fail(
-                            if hbb_common::get_version_number(&pi.version)
-                                < hbb_common::get_version_number("1.4.1")
-                            {
-                                "Remote terminal is not supported by the remote side. Please upgrade to version 1.4.1 or higher."
-                            } else {
-                                "Remote terminal is not supported by the remote side."
-                            },
-                        );
-                    }
-                    windows_peer = pi.platform == PLATFORM_WINDOWS;
-                    // Other platforms ignore the admin login and would run an ordinary shell.
-                    if !opts.admin_user.is_empty() && !windows_peer {
-                        return fail(&format!(
-                            "--admin-user is only supported for Windows peers; this peer runs {}.",
-                            pi.platform
-                        ));
-                    }
-                    let mut action = TerminalAction::new();
-                    action.set_open(OpenTerminal {
-                        terminal_id: TERMINAL_ID,
-                        rows: ROWS,
-                        cols: COLS,
-                        ..Default::default()
-                    });
-                    let mut msg_out = Message::new();
-                    msg_out.set_terminal_action(action);
-                    if let Err(e) = peer.send(&msg_out).await {
-                        return fail(&format!("Failed to open the terminal: {}", e));
-                    }
-                }
-                _ => {}
-            },
-            Some(message::Union::TestDelay(t)) => {
-                if !t.from_client {
-                    let mut msg_out = Message::new();
-                    msg_out.set_test_delay(t);
-                    if let Err(e) = peer.send(&msg_out).await {
-                        log::debug!("failed to echo test delay: {}", e);
-                    }
+            Some(TerminalUnion::Data(data)) => {
+                let bytes = if data.compressed {
+                    hbb_common::compress::decompress(&data.data)
+                } else {
+                    data.data.to_vec()
+                };
+                if let Some((output, code)) = scanner.feed(&bytes) {
+                    write_stdout(&output);
+                    return code;
                 }
             }
-            Some(message::Union::Misc(misc)) => {
-                if let Some(misc::Union::CloseReason(reason)) = misc.union {
-                    write_stdout(&scanner.partial());
-                    *peer_slot = None;
-                    return fail(&format!("Connection closed by the remote side: {}", reason));
-                }
+            Some(TerminalUnion::Closed(closed)) => {
+                *opened = false;
+                write_stdout(&scanner.partial());
+                return fail(&format!(
+                    "Remote shell exited before the command finished (exit code {}).",
+                    closed.exit_code
+                ));
             }
-            Some(message::Union::TerminalResponse(response)) => match response.union {
-                Some(TerminalUnion::Opened(o)) => {
-                    if !o.success {
-                        return fail(&format!("Failed to open terminal: {}", o.message));
-                    }
-                    *opened = true;
-                    let mut action = TerminalAction::new();
-                    action.set_data(TerminalData {
-                        terminal_id: TERMINAL_ID,
-                        data: scanner.markers.wrap(&opts.command, windows_peer).into_bytes().into(),
-                        ..Default::default()
-                    });
-                    let mut msg_out = Message::new();
-                    msg_out.set_terminal_action(action);
-                    if let Err(e) = peer.send(&msg_out).await {
-                        return fail(&format!("Failed to send the command: {}", e));
-                    }
-                }
-                Some(TerminalUnion::Data(data)) => {
-                    let bytes = if data.compressed {
-                        hbb_common::compress::decompress(&data.data)
-                    } else {
-                        data.data.to_vec()
-                    };
-                    if let Some((output, code)) = scanner.feed(&bytes) {
-                        write_stdout(&output);
-                        return code;
-                    }
-                }
-                Some(TerminalUnion::Closed(closed)) => {
-                    *opened = false;
-                    write_stdout(&scanner.partial());
-                    return fail(&format!(
-                        "Remote shell exited before the command finished (exit code {}).",
-                        closed.exit_code
-                    ));
-                }
-                Some(TerminalUnion::Error(error)) => {
-                    return fail(&format!("Terminal error: {}", error.message));
-                }
-                _ => {}
-            },
+            Some(TerminalUnion::Error(error)) => {
+                return fail(&format!("Terminal error: {}", error.message));
+            }
             _ => {}
         }
     }
@@ -609,7 +740,14 @@ fn create_login_msg(opts: &Options, hash: &Hash) -> (Message, PasswordSource) {
         .into(),
         ..Default::default()
     };
-    lr.set_terminal(Terminal::new());
+    if opts.copy.is_some() {
+        lr.set_file_transfer(FileTransfer {
+            show_hidden: true,
+            ..Default::default()
+        });
+    } else {
+        lr.set_terminal(Terminal::new());
+    }
     let mut msg = Message::new();
     msg.set_login_request(lr);
     (msg, source)
@@ -687,6 +825,26 @@ mod tests {
         assert_eq!(opts.id, "123456789");
         assert_eq!(opts.timeout, Some(Duration::from_secs(5)));
         assert_eq!(opts.command, "echo a b");
+    }
+
+    #[test]
+    fn parses_copy_options() {
+        let parse = |args: &[&str]| {
+            parse_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        let opts = parse(&["123456789", "--download", "/etc/hosts", "out", "--overwrite"]).unwrap();
+        assert_eq!(
+            opts.copy,
+            Some(copy::Copy {
+                direction: copy::Direction::Download,
+                from: "/etc/hosts".to_owned(),
+                to: "out".to_owned(),
+            })
+        );
+        assert!(opts.overwrite);
+        assert_eq!(opts.timeout, None);
+        assert!(parse(&["123456789", "--upload", "a"]).is_err());
+        assert!(parse(&["123456789", "--upload", "a", "b", "ls"]).is_err());
     }
 
     #[cfg(windows)]
